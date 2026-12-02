@@ -411,6 +411,20 @@ in `crates/ribbit-didj/src/ga3d.rs`. What the menu (1.35.2.4222) uses is VERIFIE
   third power-off in a row within a minute of starting: it leaves it off and says so. A player saw a loop
   (health and safety, shutting down, again), likely a game crashing in Original mode, where launch_main
   powers down after a crash.
+- **/Didj's free cluster count (fixed 2026-12-02).** Ribbit's image builder (`fatfs::Writer::finish`)
+  leaves the FSInfo free count unknown (0xFFFFFFFF), and Linux keeps it so while nothing asks for the free
+  space. dosfsck 2.11 reports that ("Free cluster summary uninitialized"), so every file check found
+  something: in Original mode every crash and every start after a power cut ended at the tune-up screen on a
+  volume with nothing wrong (VERIFIED in didjboot with a save taken while running). `brio::set_free_count`
+  counts it at each power-on; the same save then checks clean (exit_code=0) and starts.
+- **Repair (app, 2026-12-02):** Emulation > Didj > Repair the Didj's storage…, also offered when the Didj
+  reaches its tune-up screen (launch_main's "needs_repair fsck pending" or "*** NEEDS REPAIR ***" on the
+  console) or keeps turning itself off. It builds the NAND again from the packages, with the player's files
+  read from the save or none (factory), as LeapFrog Connect's repair formatted /Didj; the save before is kept
+  as `.nandblocks.before-repair` (`didj::repair_storage`).
+- Quitting Tinker Bell (its menu's Didj Home, "Are you sure you want to exit?" Yes) ends AppManager with 42,
+  which launch_main restarts without a file check (VERIFIED 2026-12-02 in didjboot, Original+ at 1x, the owner's
+  save): no tune-up screen. A player's tune-up after quitting it (1.10.1) wasn't reproduced.
 - didjboot: DIDJ_KEYS=...:POWER, DIDJ_SAVE=<.nandblocks> (start from an app save), DIDJ_SAVE_OUT=<file>.
   A broken save is repaired by DIDJ_TYPE=$'fsck.vfat -a /dev/mtdblock9
 rm -f /flags/needs_repair
@@ -538,8 +552,9 @@ is commented out ("skipping fsck delete option on errors"); the repair came from
   doesn't apply"), so the firmware can't restart itself, and the kernel probes the slot only at start-up.
   Ribbit already swaps cartridges cleanly: choosing another one presses power, waits for the power cut and
   starts again with it (and the game); no change made.
-- **By design, not changed:** the "Get connected!" reminder every 5 logins or 100 Bitz (BLT.so,
-  NumLoginsSinceLastConnect); power-off when a cartridge goes in while on (LeapFrog: "correct
+- **By design, not changed:** the "Get connected!" reminder (BLT.so, CScreenPlayerStats on the wheel,
+  read 2026-12-02: at every 5th login since the last Connect when the profile has more than 15 Bitz, or
+  for each 100 Bitz earned since then; B closes it; the autostart presses B); power-off when a cartridge goes in while on (LeapFrog: "correct
   functionality").
 - **Saves from before the .nandimage fingerprint (before fc0be81)** mix two FAT layouts when applied to
   today's image: dosfsck 2.11 then runs for many minutes (more than 10 emulated) and fsck.fat 4.2 loops.

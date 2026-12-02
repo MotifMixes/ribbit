@@ -192,6 +192,28 @@ sample for sample.
 * Health and safety screen: a YouTube video (hFn62e6TbRU, other firmware) shows one;
   firmware 1.4.11.2128's rcS shows LEGAL.png instead and nothing shows
   HEALTH_AND_SAFETY.png, so its absence is right for this firmware.
+* Boot timing (player report on 1.10.1: "boots too fast, the narration starts too soon";
+  looked at 2026-12-02, nothing changed). rcS shows LEGAL.png and plays startup.wav
+  (aplay, 1.98 s), then `vnotify 6` makes VideoDaemon play LPTx_SplashAnimation.ogg (Theora
+  15 fps, 2.47 s; Vorbis 16 kHz, 2.52 s, of which 1.8 s sound). AppManager is started right
+  after aplay and runs its first screen (and its voice) as soon as it has loaded. The rates
+  are right: CLKGEN0 = 0x2F0 (PLL0 / 48 / 256 = 32000 Hz, what Ribbit's PCM out plays);
+  startup.wav comes out in 1.96 s; the video's frames change every ~26 M cycles (15 fps) and
+  its sound correlates 1.0 with the file decoded at 1x. Ribbit, Original: splash 0-1.5 s,
+  LEGAL 1.5 s, jingle 1.68-3.64 s, black from 2.5 s (AppManager opens /dev/fb0-2 and, with
+  no /tmp/vdaemon_play yet, sets the screen up), animation from 3.82 s, Language Selection
+  at 6.3 s; its voice starts 0.9 s into the animation's sound (Enhanced (new): 0.6 s), over
+  it. The firmware expects AppManager to be ready later: VideoDaemon has "UI is ready!!
+  Stopping video early!" (/tmp/ui_ready) for the other case, and libDisplay leaves a
+  playing video alone (/tmp/vdaemon_play). With the processor at 0.6x (a test only) the
+  voice starts after the animation's sound. So the cause is how fast AppManager loads:
+  Ribbit runs one instruction per clock with no cache, SDRAM or NAND wait (a real ARM926
+  needs more), and the boot loader's work (Emerald Boot reading the 2.2 MB kernel.cbf,
+  the zImage unpacking itself) takes no time. NAND alone doesn't explain it: LeapFrog's own
+  figures in /usr/bin/faster-nand-timing are ~6.8-7.5 MB/s for the internal NAND (tACS..tCAH
+  in BCLK cycles, data book: 00 = 1, 01 = 2, 10 = 3, 11 = 0; tACC = n+1), and ~10.7 MB is
+  read by 3.7 s, 7.2 MB of it before LEGAL, only ~0.8 MB while AppManager loads. UNKNOWN: a
+  real Explorer's times (power to LEGAL, jingle, animation, first screen).
 
 ## Cartridges
 
@@ -248,6 +270,18 @@ In the app: every Didj cartridge in the library is listed on the Explorer's page
 (tag "Didj cartridge"), and every Explorer cartridge on that page alone (tag
 "Cartridge"). Picking one turns the Explorer on with it in the slot, or puts it in the
 Explorer that is running; Emulation > Take the Cartridge Out takes it out.
+
+Opened as a file (Open cartridge, dropped, on the command line; `App::open_cart`), an
+Explorer cartridge goes the same way, and so does a Didj cartridge while a Leapster Explorer
+is on. Until 1.10.1 both went to a Didj (player reports: "it keeps saying I need to reinsert
+it"; with the Explorer's firmware alone, cartridges seemed unsupported). The Didj's kernel
+can't read an Explorer cartridge (type 3, FAT, no UBI: "UBI error: ubi_init: Failed to find
+MTD device Cartridge") and launch_main shows "Please reinsert your game cartridge / You will
+need to restart your Didj" (VERIFIED with didjboot and Adventure Sketchers). With no Explorer
+in the library, the Firmware Base package beside the cartridge or in a games folder is used.
+VERIFIED in Original: an Explorer cartridge put in at Language Selection (2700 M) is mounted
+at /LF/Cart (`/dev/mtdblock10`, vfat), CartManager's state 3 READY; in Enhanced (new) the
+same ("Cartridge ready !!"), from the FAT image or the raw dump.
 
 ## Saves and carrying them over
 

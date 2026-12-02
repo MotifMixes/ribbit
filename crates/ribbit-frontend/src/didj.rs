@@ -85,6 +85,9 @@ struct Shared {
     /// It shut down for idling with that setting on: it stays off and the
     /// app closes it.
     idle_off: AtomicBool,
+    /// launch_main went to its tune-up screen (PENDING_REPAIR_STATE, seen
+    /// in what it writes to the console); the app offers a repair once.
+    needs_repair: AtomicBool,
     /// On the PC's USB: the USB/IP server whose client is the cable
     /// (`pump_usb`), and news of the link for the app.
     usb: Mutex<Option<crate::emu::UsbServer>>,
@@ -331,6 +334,7 @@ impl DidjSession {
             gave_up: AtomicBool::new(false),
             keep_awake: AtomicBool::new(true),
             idle_off: AtomicBool::new(false),
+            needs_repair: AtomicBool::new(false),
             usb: Mutex::new(None),
             usb_news: Mutex::new(None),
             usb_host: AtomicBool::new(false),
@@ -489,6 +493,7 @@ impl DidjSession {
             gave_up: AtomicBool::new(false),
             keep_awake: AtomicBool::new(true),
             idle_off: AtomicBool::new(false),
+            needs_repair: AtomicBool::new(false),
             usb: Mutex::new(None),
             usb_news: Mutex::new(None),
             usb_host: AtomicBool::new(false),
@@ -585,6 +590,12 @@ impl DidjSession {
     /// True once after it shut down for idling (see `idle_off`).
     pub fn take_idle_off(&self) -> bool {
         self.shared.idle_off.swap(false, Ordering::Relaxed)
+    }
+
+    /// True once after the Didj went to its tune-up screen (see
+    /// `needs_repair`).
+    pub fn take_needs_repair(&self) -> bool {
+        self.shared.needs_repair.swap(false, Ordering::Relaxed)
     }
 
     /// Offers the Didj on the PC's USB through `server`, or stops (the
@@ -795,12 +806,18 @@ impl DidjSession {
 }
 
 /// Where the system's changes to the NAND built from `dir` are kept.
-/// Gives the NAND its factory serial if it has none, and writes Enhanced
-/// mode's fixes to it or erases them (Original),
+/// Gives the NAND its factory serial if it has none and /Didj a free
+/// cluster count if it has none (`brio::set_free_count`), and writes
+/// Enhanced mode's fixes to it or erases them (Original),
 /// before a power-on. A state load keeps the NAND as it was saved: its kernel
 /// has read the root file system already.
 fn set_mode(flash: &mut Nand, original: &Nand, enhanced: bool) {
     flash.add_factory_data();
+    match ribbit_didj::brio::set_free_count(flash) {
+        Ok(Some(free)) => tracing::info!(target: "ribbit::didj", "/Didj's free cluster count set ({free})"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(target: "ribbit::didj", "setting /Didj's free cluster count: {e}"),
+    }
     let fixed = ribbit_didj::enhanced::apply(flash, original, enhanced);
     if enhanced && fixed == 0 {
         tracing::warn!(target: "ribbit::didj", "Enhanced mode: this firmware has none of the scripts it fixes");
@@ -903,6 +920,59 @@ pub fn import_save(from: &Path, dir: &Path, save_dir: &Path) -> anyhow::Result<P
     std::fs::write(&save, &data)?;
     let _ = std::fs::remove_file(save.with_extension("nandimage"));
     Ok(save)
+}
+
+/// What `repair_storage` did.
+pub struct StorageRepair {
+    /// The player's files put on the new storage.
+    pub kept: usize,
+    /// Where the save before went (None: there was none).
+    pub backup: Option<PathBuf>,
+}
+
+/// Builds the Didj's internal storage again from its packages, as a new
+/// console's: what LeapFrog Connect's repair of a console at the tune-up
+/// screen comes to (/Didj formatted, the system written again). With
+/// `keep`, the player's files read from the save (profiles, Didjis, game
+/// progress, installed games) go on it, as when a save is carried over to
+/// another image; without, it starts as from the factory. The boot flags
+/// start empty either way (no needs_repair, no unclean start). The save
+/// before is kept as `.nandblocks.before-repair` (numbered if there is one
+/// already), with its .nandimage and .files. The Didj must be off.
+pub fn repair_storage(dir: &Path, save_dir: &Path, keep: bool) -> anyhow::Result<StorageRepair> {
+    let (original, _) = ribbit_didj::nand_and_extras_missing(dir, true).map_err(anyhow::Error::msg)?;
+    let save = save_file(dir, save_dir);
+    let files = if keep { players_files(&save, &original) } else { Vec::new() };
+    let mut backup = None;
+    if save.exists() {
+        let mut to = save.with_extension("nandblocks.before-repair");
+        let mut n = 2;
+        while to.exists() {
+            to = save.with_extension(format!("nandblocks.before-repair-{n}"));
+            n += 1;
+        }
+        std::fs::copy(&save, &to)?;
+        for ext in ["nandimage", "files"] {
+            if save.with_extension(ext).exists() {
+                std::fs::copy(save.with_extension(ext), to.with_extension(ext))?;
+            }
+        }
+        backup = Some(to);
+    }
+    if files.is_empty() {
+        for ext in ["nandblocks", "nandimage", "files"] {
+            match std::fs::remove_file(save.with_extension(ext)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    } else {
+        let (flash, _) = ribbit_didj::nand_with_files(dir, true, &files).map_err(anyhow::Error::msg)?;
+        let changes = flash.changes_from(&original);
+        write_save(&save, &format!("{:08x}", original.fingerprint()), &changes, Some(&ribbit_didj::carry::files_beyond(&flash, &original)))?;
+    }
+    tracing::info!(target: "ribbit::saves", "the Didj's storage built again ({} of the player's files kept), the save before kept as {:?}", files.len(), backup);
+    Ok(StorageRepair { kept: files.len(), backup })
 }
 
 /// Where a Leapster Explorer built from `dir` keeps its NAND's changes
@@ -1078,6 +1148,8 @@ fn run(s: &Shared, art: Option<Art>) {
     let mut quick_offs = 0;
     // AppManager's idle timer, looked at about once a second.
     let (mut idle, mut idle_frames) = (ribbit_didj::idle::IdleTimer::default(), 0u32);
+    // The end of UART0's output so far, for a line that comes in pieces.
+    let mut console_tail = String::new();
     while !s.quit.load(Ordering::Relaxed) {
         if !s.running.load(Ordering::Relaxed) {
             if let Some(h) = s.hle.lock().unwrap().as_mut() {
@@ -1147,6 +1219,18 @@ fn run(s: &Shared, art: Option<Art>) {
             // carry nothing.
             if let Some(out) = d.bus.uart.first_mut().map(std::mem::take) {
                 s.serial.output(&out.chars().map(|c| c as u8).collect::<Vec<u8>>());
+                // The tune-up screen: launch_main's PENDING_REPAIR_STATE,
+                // after a file check with a finding at power-on ("fsck
+                // pending") or after a crash ("NEEDS REPAIR", usbctl).
+                if !s.explorer && !out.is_empty() {
+                    console_tail.push_str(&out);
+                    if console_tail.contains("/flags/needs_repair fsck pending") || console_tail.contains("*** NEEDS REPAIR ***") {
+                        s.needs_repair.store(true, Ordering::Relaxed);
+                        console_tail.clear();
+                    }
+                    let keep = console_tail.char_indices().rev().nth(40).map_or(0, |(i, _)| i);
+                    console_tail.drain(..keep);
+                }
             }
             d.bus.uart.iter_mut().for_each(String::clear);
             idle_frames += 1;
@@ -2116,10 +2200,18 @@ pub fn describe_cart(path: &Path, data: &[u8]) -> Option<crate::library::Game> {
     let art = card_art(&meta, |f| fatfs::read_file(&volume, &format!("{folder}/{f}")));
     // An Explorer cartridge (Device="LeapsterExplorer", PackageID LST3-...)
     // is the same FAT volume; it plays in the Explorer's slot alone. A
-    // LeapPad's (Device="LeapPadExplorer") fits the slot too.
-    let leappad = meta.get("Device") == Some("LeapPadExplorer");
+    // LeapPad's (Device="LeapPadExplorer") fits the slot too. Later ones
+    // say Device="LeapsterExplorer" but refuse the Explorer and the LeapPad
+    // Explorer in their launcher's AppInfo.json (meta.inf AppSo=
+    // "cartLauncher.so"; `refused_platforms`): LeapPad 2 games.
+    let refused = fatfs::read_file(&volume, &format!("{folder}/cartLauncher/AppInfo.json")).map(|j| refused_platforms(&j)).unwrap_or_default();
+    let refuses = |platform: &str| refused.iter().any(|p| p.eq_ignore_ascii_case(platform));
+    let leappad2 = refuses("Emerald") && refuses("Madrid");
+    let leappad = leappad2 || meta.get("Device") == Some("LeapPadExplorer");
     let explorer = leappad || meta.get("Device") == Some("LeapsterExplorer");
-    let system = if leappad {
+    let system = if leappad2 {
+        "LeapPad 2 (a LeapPad cartridge that refuses the Leapster Explorer and the LeapPad Explorer)"
+    } else if leappad {
         "Leapster Explorer (a LeapPad cartridge)"
     } else if explorer {
         "Leapster Explorer"
@@ -2134,7 +2226,9 @@ pub fn describe_cart(path: &Path, data: &[u8]) -> Option<crate::library::Game> {
     }
     details.push((
         "Status",
-        if leappad {
+        if leappad2 {
+            "early emulation: picked, it goes into the LeapPad 2 that is on, or starts the LeapPad 2 with it in the slot (Enhanced (new) only)"
+        } else if leappad {
             "early emulation: picked, it goes into the LeapPad that is on, or starts a LeapPad 2 (or a LeapPad Explorer) with it in the slot; a Leapster Explorer alone, which most LeapPad games refuse, if the library has neither"
         } else if explorer {
             "early emulation: in the Explorer's slot, its menu shows the game; take it out from the Emulation menu"
@@ -2147,7 +2241,13 @@ pub fn describe_cart(path: &Path, data: &[u8]) -> Option<crate::library::Game> {
     let id = meta.get("ProductID").unwrap_or("").to_string();
     Some(Game {
         path: path.to_path_buf(),
-        family: if explorer { Family::Explorer } else { Family::Didj },
+        family: if leappad2 {
+            Family::LeapPad2
+        } else if explorer {
+            Family::Explorer
+        } else {
+            Family::Didj
+        },
         title,
         subtitle: meta.get("Version").map_or(String::new(), |v| format!("version {v}")),
         details,
@@ -2155,6 +2255,19 @@ pub fn describe_cart(path: &Path, data: &[u8]) -> Option<crate::library::Game> {
         key: format!("{}-cart-{id}", if explorer { "explorer" } else { "didj" }),
         art,
     })
+}
+
+/// The platforms a cartridge's launcher's AppInfo.json (`<game>/cartLauncher/`) refuses (its
+/// "BlackList", in the kernel's /sys/devices/system/board/platform names:
+/// "Emerald" the Leapster Explorer, "Madrid" the LeapPad Explorer, "LUCY"
+/// the Leapster GS); its App.so shows "This cartridge is not supported on
+/// this platform" there. Finding Dory, Frozen, PJ Masks, Paw Patrol
+/// Collection, Rusty Rivets and Trolls refuse all three. The Little
+/// Mermaid - Princess Adventures says the same on the Explorer from its
+/// own code, with no list (UNKNOWN which consoles it takes).
+pub fn refused_platforms(app_info: &[u8]) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_slice(app_info.strip_prefix(b"\xef\xbb\xbf").unwrap_or(app_info)).unwrap_or_default();
+    json.get("BlackList").and_then(|l| l.as_array()).into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect()
 }
 
 /// A Didj cartridge's entry on the Explorer's page: the Explorer plays
@@ -2190,8 +2303,9 @@ pub const EXPLORER_CART_TAG: &str = "Didj cartridge";
 /// The tag of an Explorer cartridge's own entry (`describe_cart`).
 pub const EXPLORER_OWN_CART_TAG: &str = "Cartridge";
 
-/// The second tag of a LeapPad cartridge's entry (Device="LeapPadExplorer"):
-/// it plays on the LeapPad 2 and the LeapPad Explorer first.
+/// The second tag of a LeapPad cartridge's entry (Device="LeapPadExplorer",
+/// or one that refuses the Explorer): it plays on the LeapPad 2 and the
+/// LeapPad Explorer first (on the LeapPad 2 alone: `Family::LeapPad2`).
 pub const LEAPPAD_CART_TAG: &str = "LeapPad";
 
 /// The dump at `path` if it is a Didj cartridge (zipped or not): the raw
@@ -2312,24 +2426,50 @@ mod tests {
     /// RIBBIT_DIDJ_SHOT=<file.png> saves the picture.
     /// Every Leapster Explorer cartridge dump (zipped or not) in
     /// RIBBIT_EXPLORER_CARTS is an Explorer game that goes into its slot,
-    /// titled from its meta.inf, and reads as a cartridge with the Emerald type.
+    /// titled from its meta.inf, and reads as a cartridge with the Emerald
+    /// type; but those whose AppInfo.json refuses the Explorer and the
+    /// LeapPad Explorer (the user's 86 dumps: Finding Dory, Frozen x2, PJ
+    /// Masks, Paw Patrol Collection, Rusty Rivets, Trolls) are the LeapPad
+    /// 2's, listed on its page alone.
     #[test]
     #[ignore]
     fn explorer_cartridges_are_explorer_games() {
+        use crate::library::Family;
         let dir = PathBuf::from(std::env::var("RIBBIT_EXPLORER_CARTS").expect("RIBBIT_EXPLORER_CARTS"));
-        let mut n = 0;
+        let (mut n, mut leappad2) = (0, Vec::new());
         for e in std::fs::read_dir(&dir).unwrap() {
             let path = e.unwrap().path();
             let raw = read_cart(&path).unwrap_or_else(|| panic!("{}: not read as a cartridge", path.display()));
             let data = ribbit_core::read_image(&path).unwrap();
             let g = describe_cart(&path, &data).unwrap_or_else(|| panic!("{}: no meta.inf", path.display()));
-            assert!(g.family == crate::library::Family::Explorer && g.plays_in_explorer_slot() && !g.is_explorer_cart(), "{}", path.display());
+            if g.family == Family::LeapPad2 {
+                assert!(g.is_leappad2_cart() && !g.plays_in_explorer_slot(), "{}", path.display());
+                assert!(g.listed_on(Family::LeapPad2) && !g.listed_on(Family::Explorer) && !g.listed_on(Family::LeapPadExplorer), "{}", path.display());
+                leappad2.push(g.title.clone());
+            } else {
+                assert!(g.family == Family::Explorer && g.plays_in_explorer_slot() && !g.is_explorer_cart(), "{}", path.display());
+                assert!(g.listed_on(Family::Explorer) && g.listed_on(Family::LeapPad2) == g.is_leappad_cart(), "{}", path.display());
+            }
             assert!(!g.title.is_empty());
+            // Opened as a file (`open_cart`), it is told from a Didj
+            // cartridge by its raw dump: it goes to the Explorer's slot, not
+            // to a Didj (which asks to reinsert it).
+            assert!(describe_cart(&path, &raw).is_some_and(|g| g.family == crate::library::Family::Explorer), "{}: raw", path.display());
             assert_eq!(ribbit_didj::cart::Cart::new(raw).unwrap().cart_type(), ribbit_didj::cart::EMERALD);
             n += 1;
         }
         assert!(n > 0);
-        println!("{n} Explorer cartridges");
+        println!("{n} Explorer cartridges, {} of them the LeapPad 2's: {leappad2:?}", leappad2.len());
+    }
+
+    /// A cartridge's AppInfo.json: the platforms in its BlackList (Trolls'
+    /// as on its dump), none when it has none or isn't JSON.
+    #[test]
+    fn cartridge_refused_platforms() {
+        let trolls = b"\xef\xbb\xbf{\n\t\"App\":\"App.so\",\n\t\"BlackList\": [\n\t\t\"Emerald\",\"Madrid\",\"LUCY\"\n\t],\n\t\"FontSize\": 16\n}";
+        assert_eq!(refused_platforms(trolls), ["Emerald", "Madrid", "LUCY"]);
+        assert!(refused_platforms(b"{\"App\":\"App.so\"}").is_empty());
+        assert!(refused_platforms(b"\x00\x00").is_empty());
     }
 
     /// "Turn off when idle" on all three modes, in real time (9 minutes):
@@ -2908,6 +3048,38 @@ mod tests {
             assert!(ok.iter().all(|&o| o), "{name}: state round trips {ok:?}");
             assert!(!unclean, "{name}: the next start found the file systems unclean");
         }
+    }
+
+    /// The storage repair (`repair_storage`) on a set-up console's save
+    /// (RIBBIT_DIDJ_DIR, RIBBIT_DIDJ_SAVE, copied): keeping, the player's
+    /// files are those the save had and it is a save of this image; the
+    /// save before is kept; as from the factory, no save is left.
+    #[test]
+    #[ignore]
+    fn didj_repair_storage() {
+        let dir = PathBuf::from(std::env::var("RIBBIT_DIDJ_DIR").expect("RIBBIT_DIDJ_DIR"));
+        let save = PathBuf::from(std::env::var("RIBBIT_DIDJ_SAVE").expect("RIBBIT_DIDJ_SAVE"));
+        let saves = std::env::temp_dir().join("ribbit-didj-repair");
+        let _ = std::fs::remove_dir_all(&saves);
+        std::fs::create_dir_all(&saves).unwrap();
+        let ours = save_file(&dir, &saves);
+        std::fs::copy(&save, &ours).unwrap();
+        std::fs::copy(save.with_extension("nandimage"), ours.with_extension("nandimage")).unwrap();
+        let (original, _) = ribbit_didj::nand_and_extras_missing(&dir, true).unwrap();
+        let before = players_files(&ours, &original);
+        assert!(!before.is_empty());
+        let r = repair_storage(&dir, &saves, true).unwrap();
+        eprintln!("kept {} files, backup {:?}", r.kept, r.backup);
+        assert_eq!(r.kept, before.len());
+        assert!(r.backup.as_ref().is_some_and(|b| b.exists()));
+        assert_eq!(std::fs::read_to_string(ours.with_extension("nandimage")).unwrap(), format!("{:08x}", original.fingerprint()));
+        let after = players_files(&ours, &original);
+        let names = |f: &[(String, Vec<u8>)]| f.iter().map(|f| f.0.to_ascii_lowercase()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names(&after), names(&before));
+        let r = repair_storage(&dir, &saves, false).unwrap();
+        assert_eq!(r.kept, 0);
+        assert!(r.backup.is_some_and(|b| b.file_name().unwrap().to_string_lossy().ends_with("before-repair-2")));
+        assert!(!ours.exists() && !ours.with_extension("nandimage").exists());
     }
 
     /// A Didj save folder, imported (`import_didj_folder`). It is made

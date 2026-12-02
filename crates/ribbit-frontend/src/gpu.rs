@@ -690,6 +690,44 @@ impl Gpu {
         (ax + (aw - w) / 2.0, ay + (ah - h) / 2.0, w, h)
     }
 
+    /// A picture of `size` turned `turns` quarters clockwise (Video >
+    /// Screen rotation): its pixels and its size turned.
+    pub fn rotate(px: &[u32], size: (usize, usize), turns: u8) -> (Vec<u32>, (usize, usize)) {
+        let (w, h) = size;
+        let px = &px[..(w * h).min(px.len())];
+        if turns % 4 == 0 || px.len() < w * h {
+            return (px.to_vec(), size);
+        }
+        let turned = if turns % 2 == 1 { (h, w) } else { (w, h) };
+        let mut out = vec![0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (tx, ty) = match turns % 4 {
+                    1 => (h - 1 - y, x),
+                    2 => (w - 1 - x, h - 1 - y),
+                    _ => (y, w - 1 - x),
+                };
+                out[ty * turned.0 + tx] = px[y * w + x];
+            }
+        }
+        (out, turned)
+    }
+
+    /// A point on a picture turned `turns` quarters clockwise and drawn at
+    /// `at` (x, y, w, h), as the same point of the picture unturned drawn
+    /// from the same corner: the point and that picture's rectangle.
+    pub fn unrotate_point(pos: (f64, f64), at: (f32, f32, f32, f32), turns: u8) -> ((f64, f64), (f32, f32, f32, f32)) {
+        let (x, y, w, h) = at;
+        let (u, v) = ((pos.0 - x as f64) / w.max(1.0) as f64, (pos.1 - y as f64) / h.max(1.0) as f64);
+        let ((u, v), (w, h)) = match turns % 4 {
+            0 => return (pos, at),
+            1 => ((v, 1.0 - u), (h, w)),
+            2 => ((1.0 - u, 1.0 - v), (w, h)),
+            _ => ((1.0 - v, u), (h, w)),
+        };
+        ((x as f64 + u * w as f64, y as f64 + v * h as f64), (x, y, w, h))
+    }
+
     /// A TV picture (0x00RRGGBB), `size` pixels.
     pub fn upload_tv(&mut self, pixels: &[u32], size: (usize, usize)) {
         let (w, h) = (size.0 as u32, size.1 as u32);
@@ -1407,5 +1445,33 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&hd)
             .expect("HD shader validates");
+    }
+
+    /// Screen rotation: a 3x2 picture turned each way, and a click on a
+    /// turned picture lands on the pixel that is drawn there.
+    #[test]
+    fn rotation_turns_picture_and_stylus() {
+        use super::Gpu;
+        // 0 1 2
+        // 3 4 5
+        let px = [0, 1, 2, 3, 4, 5];
+        assert_eq!(Gpu::rotate(&px, (3, 2), 0), (px.to_vec(), (3, 2)));
+        assert_eq!(Gpu::rotate(&px, (3, 2), 1), (vec![3, 0, 4, 1, 5, 2], (2, 3)));
+        assert_eq!(Gpu::rotate(&px, (3, 2), 2), (vec![5, 4, 3, 2, 1, 0], (3, 2)));
+        assert_eq!(Gpu::rotate(&px, (3, 2), 3), (vec![2, 5, 1, 4, 0, 3], (2, 3)));
+        for turns in 0..4 {
+            let (turned, (tw, th)) = Gpu::rotate(&px, (3, 2), turns);
+            // Drawn 10 window pixels per picture pixel at (100, 50).
+            let at = (100.0, 50.0, tw as f32 * 10.0, th as f32 * 10.0);
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let click = (105.0 + tx as f64 * 10.0, 55.0 + ty as f64 * 10.0);
+                    let ((cx, cy), (x, y, w, h)) = Gpu::unrotate_point(click, at, turns);
+                    assert_eq!((w, h), (30.0, 20.0));
+                    let (px_x, px_y) = (((cx - x as f64) / 10.0) as usize, ((cy - y as f64) / 10.0) as usize);
+                    assert_eq!(px[px_y * 3 + px_x], turned[ty * tw + tx], "turns {turns} at {tx},{ty}");
+                }
+            }
+        }
     }
 }

@@ -152,6 +152,31 @@ pub fn install(flash: &mut Nand, files: &[(String, Vec<u8>)]) -> Result<(), Stri
     ubi::write_volume(flash, nand::partition("Brio").unwrap(), "ubi_Brio", &volume)
 }
 
+/// Counts the free clusters into the FSInfo sector when it says "unknown"
+/// (0xFFFFFFFF), as Ribbit's image builder (fatfs::Writer::finish) leaves
+/// it, and as Linux keeps it while nothing asks for the free space. dosfsck
+/// 2.11 reports an unknown count ("Free cluster summary uninitialized"),
+/// and the firmware's file check (fsck_watch.sh) takes any report as damage:
+/// after a crash or a power cut that put the console at its tune-up screen
+/// in Original mode, on a volume with nothing wrong. A volume LeapFrog's
+/// tools formatted has a count, which Linux then keeps up to date. Done
+/// before a power-on; returns the count written, None when there was one.
+pub fn set_free_count(flash: &mut Nand) -> Result<Option<u32>, String> {
+    let part = nand::partition("Brio").unwrap();
+    let head = ubi::read_volume(flash, part, ubi::LEB);
+    let Some(v) = fatfs::Volume::parse(&head).filter(|v| !v.fat16) else { return Ok(None) };
+    let info = u16::from_le_bytes([head[48], head[49]]) as usize * v.bytes_per_sector;
+    if head.get(info..info + 4) != Some(b"RRaA") || head.get(info + 488..info + 492) != Some(&[0xFF; 4]) {
+        return Ok(None);
+    }
+    let fat = ubi::read_volume(flash, part, v.fat + 4 * (v.clusters as usize + 2));
+    let free = (2..v.clusters as usize + 2).filter(|&c| u32::from_le_bytes(fat[v.fat + 4 * c..v.fat + 4 * c + 4].try_into().unwrap()) & 0x0FFF_FFFF == 0).count() as u32;
+    let mut leb = head;
+    leb[info + 488..info + 492].copy_from_slice(&free.to_le_bytes());
+    ubi::write_leb(flash, part, 0, &leb)?;
+    Ok(Some(free))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +225,19 @@ mod tests {
         let mut flash = Nand::erased();
         install(&mut flash, &[("Base/x.txt".to_string(), b"hi".to_vec())]).unwrap();
         let d = ubi::read_volume(&flash, nand::partition("Brio").unwrap(), 1024 * 1024);
+        assert_eq!(fatfs::read_file(&d, "Base/x.txt").as_deref(), Some(&b"hi"[..]));
+    }
+
+    /// The built volume's unknown free count is counted once: all clusters
+    /// but the root's, Base's and the file's; the files stay readable.
+    #[test]
+    fn the_free_count_is_set() {
+        let mut flash = Nand::erased();
+        install(&mut flash, &[("Base/x.txt".to_string(), b"hi".to_vec())]).unwrap();
+        assert_eq!(set_free_count(&mut flash), Ok(Some(110188 - 3)));
+        assert_eq!(set_free_count(&mut flash), Ok(None));
+        let d = ubi::read_volume(&flash, nand::partition("Brio").unwrap(), 1024 * 1024);
+        assert_eq!(&d[512 + 488..512 + 492], &(110188u32 - 3).to_le_bytes());
         assert_eq!(fatfs::read_file(&d, "Base/x.txt").as_deref(), Some(&b"hi"[..]));
     }
 }

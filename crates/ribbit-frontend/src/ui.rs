@@ -87,6 +87,9 @@ pub enum Action {
     /// The same on the Leapster Explorer (`explorer_library`).
     ExplorerJob(crate::didj_library::Job),
     ImportDidjFolder(PathBuf),
+    /// Build the Didj's storage again from its packages, with the player's
+    /// files (`keep`) or as from the factory (`didj::repair_storage`).
+    RepairDidj { keep: bool },
     /// Unpack this zip of RockIt Twist packages and use it as the content.
     ImportTwistZip(PathBuf),
     /// Change the Leapster 2's SD card (Emulation › Leapster 2 SD card).
@@ -223,16 +226,20 @@ pub enum BindingsConsole {
     /// The Leapster's keys (also the L-MAX, Leapster 2, Explorer and Didj).
     #[default]
     Leapster,
+    /// The same keys, under the Didj's names for its buttons
+    /// (`didj::CONTROLS`: L and R are the volume keys).
+    Didj,
     Zippity,
     RockItTwist,
 }
 
 impl BindingsConsole {
-    const ALL: [BindingsConsole; 3] = [BindingsConsole::Leapster, BindingsConsole::Zippity, BindingsConsole::RockItTwist];
+    const ALL: [BindingsConsole; 4] = [BindingsConsole::Leapster, BindingsConsole::Didj, BindingsConsole::Zippity, BindingsConsole::RockItTwist];
 
     fn label(self) -> &'static str {
         match self {
             BindingsConsole::Leapster => "Leapster",
+            BindingsConsole::Didj => "Didj",
             BindingsConsole::Zippity => "Zippity",
             BindingsConsole::RockItTwist => "RockIt Twist",
         }
@@ -277,6 +284,9 @@ pub struct UiState {
     /// A game whose save data the player asked to delete (path, title):
     /// asks to confirm.
     delete_save: Option<(PathBuf, String)>,
+    /// Offers to repair the Didj's storage (`didj_repair_prompt`), with
+    /// what went wrong (empty: asked for from the menu).
+    pub didj_repair: Option<String>,
     /// The library's page and search.
     pub library: LibraryView,
     /// The game (title) that was closed because the console (name) turned
@@ -592,7 +602,7 @@ fn side_menu(ctx: &egui::Context, st: &mut UiState, settings: &mut Settings, inf
 
 /// How many of the UI's windows are open.
 fn open_windows(st: &UiState) -> usize {
-    [st.manual.open, st.show_updates, st.show_controls, st.show_about, st.show_bindings, st.show_status, st.show_serial, st.browser.open.is_some()]
+    [st.manual.open, st.show_updates, st.show_controls, st.show_about, st.show_bindings, st.show_status, st.show_serial, st.browser.open.is_some(), st.didj_repair.is_some()]
         .into_iter()
         .filter(|&o| o)
         .count()
@@ -1334,6 +1344,16 @@ fn menus(ui: &mut egui::Ui, st: &mut UiState, settings: &mut Settings, info: &In
                 ui.close();
             }
             if ui
+                .button("Repair the Didj's storage…")
+                .on_hover_text(
+                    "For a Didj stuck at the tune-up screen (\"Please Connect To Your Computer\") or one that keeps                      turning itself off: builds its storage again from its packages, keeping its profiles and game                      progress if you choose. The save before is kept as a .before-repair file.",
+                )
+                .clicked()
+            {
+                st.didj_repair = Some(String::new());
+                ui.close();
+            }
+            if ui
                 .checkbox(&mut settings.didj_extras_notice, "Say which optional packages are missing")
                 .on_hover_text(
                     "When the Didj starts without JetPack Heroes (DIDJ-0x000F0001) or the AstroGuyHelmet avatar \
@@ -1676,6 +1696,16 @@ fn menus(ui: &mut egui::Ui, st: &mut UiState, settings: &mut Settings, info: &In
                     actions.push(Action::SetWindowScale(s));
                     ui.close();
                 }
+            }
+        });
+        sub_menu(ui, "Screen rotation", |ui| {
+            let before = settings.screen_rotation;
+            let tip = "Turns the picture, and the stylus with it: LeapPad Explorer e-books drawn sideways, for one. Every console but the Leapster, L-MAX, Leapster TV and Leapster 2. At once.";
+            for (turns, label) in [(0, "None (original)"), (1, "Right (90°)"), (2, "Upside down (180°)"), (3, "Left (90°)")] {
+                ui.radio_value(&mut settings.screen_rotation, turns, label).on_hover_text(tip);
+            }
+            if settings.screen_rotation != before {
+                actions.push(Action::SettingsChanged);
             }
         });
         if item(ui, if info.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, "F11") {
@@ -3991,6 +4021,33 @@ fn dialogs(ctx: &egui::Context, st: &mut UiState, settings: &mut Settings, info:
                     actions.push(Action::SettingsChanged);
                 }
             }
+            BindingsConsole::Didj => {
+                egui::Grid::new("didj-bindings").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                    for (b, _, name) in crate::didj::CONTROLS {
+                        ui.label(name);
+                        let label = if st.capturing == Some(b) {
+                            "press a key…".to_string()
+                        } else {
+                            settings.key_for(b).map_or("—".to_string(), settings::key_label)
+                        };
+                        if ui.add(egui::Button::new(label).min_size([110.0, 0.0].into())).clicked() {
+                            st.capturing = Some(b);
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("The Didj shares these keys with the Leapster (L and R are its volume keys).")
+                        .size(12.0)
+                        .color(egui::Color32::from_gray(170)),
+                );
+                ui.separator();
+                if ui.button("Restore defaults").clicked() {
+                    settings.keys = settings::default_keys();
+                    st.capturing = None;
+                    actions.push(Action::SettingsChanged);
+                }
+            }
             BindingsConsole::Zippity => {
                 egui::Grid::new("zippity-bindings").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                     for t in crate::zippity::ZipKey::ALL {
@@ -4085,6 +4142,17 @@ fn dialogs(ctx: &egui::Context, st: &mut UiState, settings: &mut Settings, info:
             }
         });
         ui.separator();
+        ui.label(egui::RichText::new("On the Didj").strong());
+        egui::Grid::new("didj").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
+            for (b, _, name) in crate::didj::CONTROLS {
+                if let Some(k) = settings.key_for(b) {
+                    ui.label(name);
+                    ui.label(settings::key_label(k));
+                    ui.end_row();
+                }
+            }
+        });
+        ui.separator();
         ui.label(egui::RichText::new("On the Zippity").strong());
         egui::Grid::new("zippity").num_columns(3).spacing([24.0, 4.0]).show(ui, |ui| {
             for t in crate::zippity::ZipKey::ALL {
@@ -4149,7 +4217,7 @@ fn dialogs(ctx: &egui::Context, st: &mut UiState, settings: &mut Settings, info:
                 ("Hint", "X or Y"),
                 ("Pause", "Start"),
                 ("Home", "Back / Select"),
-                ("Volume - / +", "LB / RB"),
+                ("Volume - / + (Didj L / R)", "LB / RB"),
                 ("Menu", "Guide"),
             ] {
                 ui.label(what);
@@ -4214,6 +4282,13 @@ fn dialogs(ctx: &egui::Context, st: &mut UiState, settings: &mut Settings, info:
         && let Some(answer) = delete_save_prompt(ctx, &path, &title)
     {
         st.delete_save = None;
+        actions.extend(answer);
+    }
+
+    if let Some(why) = st.didj_repair.clone()
+        && let Some(answer) = didj_repair_prompt(ctx, &why)
+    {
+        st.didj_repair = None;
         actions.extend(answer);
     }
 
@@ -4308,6 +4383,74 @@ fn problem_card(ctx: &egui::Context, p: &Problem) -> bool {
 
 /// Asks whether to clear a previous owner's players from a Zippity dump:
 /// a small card over the dimmed screen.
+/// Asks how to repair the Didj's storage (`Action::RepairDidj`): `why` is
+/// what went wrong, if anything did. Some(None) when cancelled.
+fn didj_repair_prompt(ctx: &egui::Context, why: &str) -> Option<Option<Action>> {
+    let screen = ctx.content_rect();
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("didj_repair_dim")))
+        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+    let mut answer = None;
+    egui::Area::new(egui::Id::new("didj_repair"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(24, 27, 30))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(30)))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(26, 22))
+                .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: egui::Color32::from_black_alpha(140) })
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("Repair the Didj's storage?").size(20.0).strong().color(egui::Color32::WHITE));
+                        ui.add_space(6.0);
+                        if !why.is_empty() {
+                            ui.label(egui::RichText::new(why).size(14.0).color(egui::Color32::from_gray(220)));
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "A real Didj with damaged storage asks to be connected to a computer, where LeapFrog                                  Connect repaired it. Ribbit can build the storage again from the Didj's packages                                  instead. The save before is kept as a .before-repair file in Ribbit's saves folder                                  (Emulation > Didj > Import a Didj save brings it back).",
+                            )
+                            .size(13.0)
+                            .color(egui::Color32::from_gray(170)),
+                        );
+                        ui.add_space(18.0);
+                        let size = egui::vec2(300.0, 36.0);
+                        if primary_button(ui, "Repair, keeping profiles and progress", size)
+                            .on_hover_text("The profiles, Didjis, game progress and installed games are read from the save and put on the new storage.")
+                            .clicked()
+                        {
+                            answer = Some(Some(Action::RepairDidj { keep: true }));
+                        }
+                        ui.add_space(6.0);
+                        let reset = egui::Button::new(egui::RichText::new("Reset to factory (profiles and progress are lost)").color(egui::Color32::WHITE))
+                            .fill(egui::Color32::from_rgb(190, 52, 46))
+                            .corner_radius(8)
+                            .min_size(size);
+                        if ui
+                            .add_sized(size, reset)
+                            .on_hover_text("If the Didj still won't start after a repair: it starts as a new console, with the first-time questions.")
+                            .clicked()
+                        {
+                            answer = Some(Some(Action::RepairDidj { keep: false }));
+                        }
+                        ui.add_space(6.0);
+                        let cancel = egui::Button::new(egui::RichText::new("Not now").color(egui::Color32::from_gray(200)))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(70)))
+                            .corner_radius(8)
+                            .min_size(size);
+                        if ui.add_sized(size, cancel).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            answer = Some(None);
+                        }
+                    });
+                });
+        });
+    answer
+}
+
 fn zippity_clean_prompt(ctx: &egui::Context, path: &std::path::Path) -> Option<Action> {
     let screen = ctx.content_rect();
     ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("zippity_clean_dim")))

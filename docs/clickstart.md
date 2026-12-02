@@ -23,6 +23,19 @@ keyboard and mouse. Ribbit emulates it in `crates/ribbit-clickstart`
   below), not through the SIO as MAME's notes suggest.
 - **SIO** (port C bits 11 SDA, 12 SCK, per MAME): a second sound chip
   that the system streams compressed sound to (see "The SIO sound chip").
+- **Sprites:** all 256 entries of sprite RAM (0x2c00-0x2fff) are drawn.
+  INFERRED from the cartridges (2026-12-02): MAME draws only the first 64
+  on its SPG28x, and so did Ribbit, but 9 of the 15 cartridges fill more
+  (most at once, 18000 frames of random play each: Go Diego Go 238,
+  Finding Nemo 130, Backyardigans 127, Cars 119, Bob the Builder 108,
+  Thomas and Disney Princess 101, Scout 95, Kai-lan 79; the system ROM and
+  the other carts stay under 40), and what lands past 64 is part of the
+  scene, never garbage: the exit button, the score, the pointer, Flounder
+  in Disney Princess's Ariel's Treasure maze, Bob the Builder's brick-wall
+  wipe, Diego's scenery. With 64 those vanished, or blinked as a scene's
+  count went over and under 64, so the activity looked frozen with no
+  input working (player report against 1.10.1: Bob the Builder, Disney
+  Princess, Finding Nemo).
 
 ## What works
 

@@ -310,13 +310,20 @@ impl Game {
 
     /// A LeapPad cartridge (an Explorer-slot dump made for the LeapPads).
     pub fn is_leappad_cart(&self) -> bool {
-        self.family == Family::Explorer && self.has_tag(crate::didj::LEAPPAD_CART_TAG)
+        matches!(self.family, Family::Explorer | Family::LeapPad2) && self.has_tag(crate::didj::LEAPPAD_CART_TAG)
+    }
+
+    /// A LeapPad cartridge that refuses the LeapPad Explorer too
+    /// (`didj::refused_platforms`): the LeapPad 2's alone.
+    pub fn is_leappad2_cart(&self) -> bool {
+        self.family == Family::LeapPad2 && self.is_leappad_cart()
     }
 
     /// Whether the library tab `tab` lists it: its console's, and LeapPad
-    /// cartridges on the LeapPad 2's and LeapPad Explorer's pages too.
+    /// cartridges on the LeapPad 2's and LeapPad Explorer's pages too (the
+    /// LeapPad 2's own on its page alone).
     pub fn listed_on(&self, tab: Family) -> bool {
-        tab.lists(self.family) || (matches!(tab, Family::LeapPad2 | Family::LeapPadExplorer) && self.is_leappad_cart())
+        tab.lists(self.family) || (matches!(tab, Family::LeapPad2 | Family::LeapPadExplorer) && self.is_leappad_cart() && !self.is_leappad2_cart())
     }
 }
 
@@ -1323,7 +1330,11 @@ fn read_cartridge(data: Vec<u8>) -> Option<Cartridge> {
     let pointer = data.get(0x140..0x144).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
     let plausible = at(0) || pointer.and_then(|p| p.checked_sub(0x8000_0000)).is_some_and(|o| at(o as usize));
     let cart = Cartridge::from_bytes(data).ok()?;
-    (cart.known().is_some() || cart.header().is_ok() || plausible).then_some(cart)
+    // Or the cartridge checksum the BIOS checks before it boots a cart
+    // (all 710 dumps of the collection match it): a dump without the
+    // header that the BIOS would still run is a game too.
+    let boots = ribbit_memory::cartridge::checksum(cart.rom()).is_some_and(|(sum, stored, _)| sum == stored);
+    (cart.known().is_some() || cart.header().is_ok() || plausible || boots).then_some(cart)
 }
 
 /// An iQuest cartridge, named from its file ("iQuest 4.0 Science Grade 5
@@ -2151,5 +2162,44 @@ mod tests {
         let carts: Vec<_> = files.iter().filter(|p| matches!(classify(p), Some(Found::Cart(_)))).collect();
         assert_eq!(carts, [&dir.join("sub").join("game.bin")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cartridge_is_its_header_or_its_checksum() {
+        let word = |rom: &mut Vec<u8>, at: usize, v: u32| rom[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let mut rom = vec![0x5Au8; 0x1_0000];
+        assert!(read_cartridge(rom.clone()).is_none(), "any big file");
+        // No "LEAP", but the BIOS's checksum (one word: the image is shorter
+        // than its 3988-byte step) matches.
+        word(&mut rom, 0, 0x1234_5678);
+        word(&mut rom, 0x11C, 0x8000_0000);
+        word(&mut rom, 0x120, 0x8000_0100);
+        word(&mut rom, 0x128, 0x8000_0104);
+        word(&mut rom, 0x104, 0x1234_5678);
+        assert!(read_cartridge(rom.clone()).is_some());
+        word(&mut rom, 0x104, 0x1234_5679);
+        assert!(read_cartridge(rom.clone()).is_none(), "checksum differs");
+        rom[..4].copy_from_slice(b"LEAP");
+        assert!(read_cartridge(rom).is_some());
+    }
+
+    /// Every file in a folder of Leapster cartridge dumps (the player's
+    /// own, never stored here) is found as a Leapster or Leapster 2 game.
+    /// RIBBIT_LEAPSTER_CARTS=folder cargo test -p ribbit-frontend leapster_collection -- --nocapture
+    #[test]
+    fn leapster_collection_is_found() {
+        let Some(dir) = std::env::var_os("RIBBIT_LEAPSTER_CARTS") else {
+            eprintln!("RIBBIT_LEAPSTER_CARTS not set; skipping");
+            return;
+        };
+        let mut files = Vec::new();
+        collect(Path::new(&dir), 0, &mut files);
+        let missed: Vec<_> = files
+            .iter()
+            .filter(|p| !matches!(family_of(p), Some(Family::Leapster | Family::Leapster2)))
+            .inspect(|p| eprintln!("not a Leapster game: {}", p.display()))
+            .collect();
+        eprintln!("{} files, {} missed", files.len(), missed.len());
+        assert!(missed.is_empty());
     }
 }

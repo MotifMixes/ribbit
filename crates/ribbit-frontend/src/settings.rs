@@ -65,6 +65,11 @@ pub struct Settings {
     /// Window size as a multiple of 160 pixels (0 = the largest that fits
     /// the screen).
     pub window_scale: u32,
+    /// The picture turned this many quarters clockwise (0-3), the stylus
+    /// with it (LeapPad e-books drawn sideways): every console but the
+    /// Leapster models, whose square LCD goes through its own display and
+    /// HD drawing. At once.
+    pub screen_rotation: u8,
     pub volume: f32,
     /// Host-side sound effects (the hardware is mono, 8 kHz).
     pub audio_enhance: crate::audio_out::Enhance,
@@ -309,6 +314,7 @@ impl Default for Settings {
             display: Display::Pixel,
             ai: Default::default(),
             window_scale: 0,
+            screen_rotation: 0,
             volume: 0.8,
             audio_enhance: Default::default(),
             pcm_rate: Default::default(),

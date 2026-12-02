@@ -17,6 +17,7 @@ pub const PER_GAME: &[&str] = &[
     "hd_vectors",
     "hd_trace_pixel_art",
     "window_scale",
+    "screen_rotation",
     "volume",
     "muted",
     "audio_enhance",

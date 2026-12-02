@@ -7,6 +7,11 @@
 //! 3. "Select a Game" (a cartridge first, then the games on the console):
 //!    DOWN until the panel shows the game's art, then A.
 //!
+//! On the wheel the menu may first show its "Reminder / Get connected! /
+//! Spend your BITZ" popup (CScreenPlayerStats::EnticeConnectionPopup, BLT.so:
+//! at every 5th login since the last LeapFrog Connect with more than 15
+//! Bitz, or after each 100 Bitz earned since then); B closes it.
+//!
 //! The firmware itself is untouched. Nothing is pressed on a screen it
 //! doesn't recognise (a console still being set up, another language, a
 //! popup): it waits, and gives up after a while, leaving the menu as it is.
@@ -20,12 +25,14 @@ const H: usize = 240;
 
 /// White text masks (every channel above 200) of the menu as Ribbit draws
 /// it: the headers "Select a name" and "Select a Game" in `HEADER`, the
-/// wheel's panel labels "My Didj" and "My Games" in `LABEL`. Bits row by
-/// row, the lowest bit first.
+/// wheel's panel labels "My Didj" and "My Games" in `LABEL`, the popup's
+/// "Reminder / Get connected!" in `REMINDER`. Bits row by row, the lowest
+/// bit first.
 const MASKS: &[u8] = include_bytes!("menu_masks.bin");
 /// x, y, width, height.
 const HEADER: (usize, usize, usize, usize) = (150, 6, 168, 24);
 const LABEL: (usize, usize, usize, usize) = (150, 150, 110, 16);
+const REMINDER: (usize, usize, usize, usize) = (136, 90, 104, 34);
 /// Differing pixels allowed (the other screens differ by 140 or more).
 const MASK_SLACK: usize = 50;
 
@@ -114,6 +121,12 @@ impl AutoStart {
             return 0;
         }
         let press = match self.step {
+            // The popup covers the wheel's label (VERIFIED, Ribbit
+            // 2026-12-02: 5 logins and 64 Bitz); the wheel is next.
+            Step::Profile | Step::Wheel if matches(px, REMINDER, 4) => {
+                self.step = Step::Wheel;
+                button::B
+            }
             Step::Profile if matches(px, HEADER, 0) => {
                 self.step = Step::Wheel;
                 button::A
@@ -186,12 +199,13 @@ impl AutoStart {
     }
 }
 
-/// Whether `px` shows mask `n` (0, 1 headers; 2, 3 labels) in `region`.
+/// Whether `px` shows mask `n` (0, 1 headers; 2, 3 labels; 4 the
+/// reminder) in `region`.
 fn matches(px: &[u32], region: (usize, usize, usize, usize), n: usize) -> bool {
     let (rx, ry, rw, rh) = region;
     let header_bytes = (HEADER.2 * HEADER.3).div_ceil(8);
     let label_bytes = (LABEL.2 * LABEL.3).div_ceil(8);
-    let start = if n < 2 { n * header_bytes } else { 2 * header_bytes + (n - 2) * label_bytes };
+    let start = if n < 2 { n * header_bytes } else { 2 * header_bytes + (n - 2).min(2) * label_bytes };
     let mask = &MASKS[start..];
     let mut differ = 0;
     for y in 0..rh {
@@ -213,7 +227,7 @@ mod tests {
     #[test]
     fn the_masks_fit_their_regions() {
         let bytes = |(_, _, w, h): (usize, usize, usize, usize)| (w * h).div_ceil(8);
-        assert_eq!(MASKS.len(), 2 * bytes(HEADER) + 2 * bytes(LABEL));
+        assert_eq!(MASKS.len(), 2 * bytes(HEADER) + 2 * bytes(LABEL) + bytes(REMINDER));
     }
 
     #[test]

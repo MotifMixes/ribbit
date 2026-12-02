@@ -842,6 +842,15 @@ impl App {
                 self.settings.opened_bios.retain(|p| p != &path);
                 self.settings.opened_bios.insert(0, path.clone());
                 self.settings.bios = Some(path);
+                // Games play on this BIOS's console from now on: the console
+                // chosen in the library was kept before, so an L-MAX BIOS
+                // opened while the Leapster was chosen went unused (the
+                // Leapster's BIOS played), and an original Leapster BIOS
+                // opened while the L-MAX was chosen did too.
+                // One picked for that console in the library gives way to it.
+                let console = fw.known().map_or(Hardware::Leapster, |k| k.hardware);
+                self.settings.library_console = console.name().to_string();
+                self.settings.bios_picked.remove(console.name());
                 self.save_settings();
                 self.ui.toast(format!("BIOS: {name}"));
                 self.rescan_library();
@@ -947,8 +956,13 @@ impl App {
         }
         // A Didj cartridge: the Didj from the library, with it in the slot.
         if let Some(cart) = crate::didj::read_cart(&path) {
-            // A LeapPad cartridge: a LeapPad (`play_on_explorer`).
-            if crate::didj::describe_cart(&path, &cart).is_some_and(|g| g.is_leappad_cart()) {
+            // An Explorer cartridge (or a LeapPad's): the Explorer's slot
+            // (`play_on_explorer`). The Didj can't read one (FAT, no UBI) and
+            // says "Please reinsert your game cartridge". A Didj cartridge
+            // goes into the slot of a Leapster Explorer that is on, as its
+            // entry on the Explorer's page does.
+            let explorer_cart = crate::didj::describe_cart(&path, &cart).is_some_and(|g| g.family == crate::library::Family::Explorer || g.is_leappad_cart());
+            if explorer_cart || self.didj.as_ref().is_some_and(|d| d.explorer && !d.leappad && !d.leappad2) {
                 return self.play_on_explorer(&path);
             }
             // Before the library is scanned: the system package beside the
@@ -997,9 +1011,9 @@ impl App {
             }
             None => {}
         }
-        // The Leapster Explorer's firmware: the Explorer, built from the
-        // packages beside it.
-        if crate::didj::describe_explorer(&path).is_some() || crate::didj::describe_leappad2(&path).is_some() {
+        // The Leapster Explorer's firmware (or a LeapPad Explorer's or
+        // LeapPad 2's): that console, built from the packages beside it.
+        if crate::didj::describe_explorer(&path).is_some() || crate::didj::describe_leappad(&path).is_some() || crate::didj::describe_leappad2(&path).is_some() {
             return self.start_explorer(path);
         }
         // A game installed on the Explorer, or a game package for it: the
@@ -1171,10 +1185,16 @@ impl App {
             // The BIOS chosen in File > Open BIOS, if it is an original
             // Leapster's; else one from the games folders (a Leapster 2 BIOS
             // chosen there must not stand in for the Leapster).
+            // A chosen BIOS that can't be read (moved or deleted since) gives
+            // way to one in the games folders too, so it can't lock the
+            // Leapster out.
             Hardware::Leapster => {
                 let chosen = self.settings.bios.as_deref().and_then(|p| ribbit_core::load_firmware(p).ok());
-                if chosen.is_none_or(|f| f.known().is_none_or(|k| k.hardware == Hardware::Leapster)) {
+                if chosen.as_ref().is_some_and(|f| f.known().is_none_or(|k| k.hardware == Hardware::Leapster)) {
                     return Ok(None);
+                }
+                if chosen.is_none() {
+                    return Ok(self.library.bios_for(Hardware::Leapster).map(Path::to_path_buf));
                 }
                 self.library.bios_for(Hardware::Leapster).map(|p| Some(p.to_path_buf())).ok_or_else(|| {
                     (
@@ -1440,12 +1460,15 @@ impl App {
     /// with it in. A LeapPad cartridge goes to a LeapPad first: the LeapPad 2
     /// or LeapPad Explorer that is on, or else one turned on with it in
     /// (the LeapPad 2 first); an Explorer only when the library has neither.
+    /// One that refuses the Explorer and the LeapPad Explorer (Frozen,
+    /// Trolls: `Game::is_leappad2_cart`) goes to the LeapPad 2 alone.
     fn play_on_explorer(&mut self, path: &Path) {
         let Some(cart) = crate::didj::read_cart(path) else {
             return self.ui.problem("Not a cartridge", "This file isn't a Didj or Leapster Explorer cartridge dump.", path.display().to_string());
         };
-        if crate::didj::describe_cart(path, &cart).is_some_and(|g| g.is_leappad_cart()) {
-            if let Some(d) = self.didj.as_ref().filter(|d| d.explorer && d.leappad) {
+        if let Some(g) = crate::didj::describe_cart(path, &cart).filter(|g| g.is_leappad_cart()) {
+            let leappad2 = g.is_leappad2_cart();
+            if let Some(d) = self.didj.as_ref().filter(|d| d.explorer && (d.leappad2 || (d.leappad && !leappad2))) {
                 match d.set_cart(Some(cart)) {
                     Ok(()) => self.ui.toast("Cartridge in: tap it in the LeapPad's menu"),
                     Err(e) => self.ui.problem("Couldn't put the cartridge in", "The dump may be damaged.", e),
@@ -1453,10 +1476,23 @@ impl App {
                 return;
             }
             let system = |f: crate::library::Family| self.library.games.iter().find(|g| g.family == f && g.has_tag("System")).map(|g| g.path.clone());
-            if let Some(firmware) = system(crate::library::Family::LeapPad2).or_else(|| system(crate::library::Family::LeapPadExplorer)) {
+            let leappad1 = || if leappad2 { None } else { system(crate::library::Family::LeapPadExplorer) };
+            if let Some(firmware) = system(crate::library::Family::LeapPad2).or_else(leappad1) {
                 self.start_explorer(firmware);
                 self.explorer_cart = Some(cart);
                 return;
+            }
+            if leappad2 {
+                return self.ui.problem(
+                    "No LeapPad 2 in the library",
+                    format!(
+                        "{} plays on the LeapPad 2 and later: the cartridge itself refuses the Leapster Explorer and the LeapPad Explorer. \
+                         The LeapPad 2 is built from its firmware packages (PAD2-… Firmware-Base.lfp and the others LeapFrog Connect downloads). \
+                         Add the folder that holds them with \"Add games folder\".",
+                        g.title
+                    ),
+                    "",
+                );
             }
         }
         if let Some(d) = self.didj.as_ref().filter(|d| d.explorer) {
@@ -1466,7 +1502,13 @@ impl App {
             }
             return;
         }
-        let Some(firmware) = self.library.games.iter().find(|g| g.family == crate::library::Family::Explorer && g.has_tag("System")).map(|g| g.path.clone()) else {
+        // The Explorer in the library, or (before the library is scanned, or
+        // with a firmware folder that isn't a games folder) the Firmware
+        // Base package beside the cartridge or in a games folder.
+        let firmware = self.library.games.iter().find(|g| g.family == crate::library::Family::Explorer && g.has_tag("System")).map(|g| g.path.clone()).or_else(|| {
+            path.parent().into_iter().chain(self.settings.rom_folders.iter().map(PathBuf::as_path)).find_map(|d| crate::didj::find_explorer_firmware(d).filter(|f| crate::didj::describe_explorer(f).is_some()))
+        });
+        let Some(firmware) = firmware else {
             return self.ui.problem(
                 "No Leapster Explorer in the library",
                 "The Explorer is built from its firmware packages (Firmware Base.lfp and the others LeapFrog Connect downloads). Add the folder that holds them with \"Add games folder\".",
@@ -2844,6 +2886,7 @@ impl App {
                 });
             }
             Action::DidjJob(job) => self.didj_job_start(job),
+            Action::RepairDidj { keep } => self.repair_didj(keep),
             Action::ExplorerJob(job) => self.explorer_job_start(job),
             Action::TurnOnDidj => {
                 // The Didj's system package: in the library, last played, or in a games folder.
@@ -3818,6 +3861,30 @@ impl App {
         }
     }
 
+    /// Builds the Didj's storage again (`didj::repair_storage`) and powers
+    /// it on.
+    fn repair_didj(&mut self, keep: bool) {
+        let package = self.settings.didj_package.clone().filter(|p| p.is_file());
+        let Some(package) = package else {
+            self.ui.toast("Start the Didj once first, so Ribbit knows which Didj to repair");
+            return;
+        };
+        let dir = package.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        if self.didj.is_some() {
+            // Turned off first (its save written, then kept as before-repair).
+            self.end_session();
+        }
+        match crate::didj::repair_storage(&dir, &self.save_dir(), keep) {
+            Ok(r) => {
+                let kept = if r.kept > 0 { format!(", {} of its files kept", r.kept) } else { String::new() };
+                let backup = r.backup.as_ref().map_or_else(String::new, |b| format!(". The save before is kept as {}", b.display()));
+                self.ui.toast_for(format!("The Didj's storage was built again{kept}{backup}"), Duration::from_secs(8));
+                self.start_didj(package, None, None);
+            }
+            Err(e) => self.ui.problem("Couldn't repair the Didj's storage", "Its packages or its save couldn't be read or written.", format!("{e:#}")),
+        }
+    }
+
     /// Offers the Didj's serial console on TCP if so set, else stops.
     fn apply_serial_tcp(&mut self) {
         if !self.settings.didj_serial_tcp {
@@ -4021,6 +4088,8 @@ impl App {
                 }
                 return;
             };
+            // Turned as shown (Video > Screen rotation).
+            let picture = if self.session.is_none() && self.settings.screen_rotation % 2 == 1 { (picture.1, picture.0) } else { picture };
             self.rec_view = self.view_layout().map(|l| crate::console_view::capture_size(&l, (picture.1 as f32 / l.screen.height()).ceil() as u32));
             let size = self.rec_view.map_or(picture, |(w, h)| (w as usize, h as usize));
             let dir = self.record_dir();
@@ -4209,12 +4278,25 @@ impl App {
                 None => {}
             }
             if d.take_gave_up() {
-                let explain = if self.settings.didj_enhanced {
-                    "It turned itself off 3 times in a row soon after starting, so Ribbit left it off. Try starting the Didj's menu without a game, or another cartridge."
+                let explain = if d.explorer {
+                    "It turned itself off 3 times in a row soon after starting, so Ribbit left it off. Try starting its menu without a game, or another cartridge."
+                } else if self.settings.didj_enhanced {
+                    "The Didj turned itself off 3 times in a row soon after starting, so Ribbit left it off. Try its menu without a game or another cartridge first; if it still turns off, its storage may be damaged."
                 } else {
-                    "It turned itself off 3 times in a row soon after starting, so Ribbit left it off. In Original mode a Didj turns itself off when a game crashes; Original+ mode (Emulation > Didj) goes back to the menu instead."
+                    "The Didj turned itself off 3 times in a row soon after starting, so Ribbit left it off. In Original mode a Didj turns itself off when a game crashes; Original+ mode (Emulation > Didj) goes back to the menu instead. If it still turns off, its storage may be damaged."
                 };
-                self.ui.problem("The Didj keeps turning itself off", explain, "");
+                if d.explorer {
+                    self.ui.problem(format!("The {name} keeps turning itself off"), explain, "");
+                } else {
+                    self.ui.didj_repair = Some(explain.to_string());
+                }
+            }
+            // At the tune-up screen, which only a computer (LeapFrog
+            // Connect) leads out of on a real Didj.
+            if d.take_needs_repair() {
+                self.ui.didj_repair = Some(
+                    "The Didj is at its tune-up screen (\"Please Connect To Your Computer\"): a check found errors in its storage, after a crash or a start that followed a power cut.".to_string(),
+                );
             }
             Self::log_underruns(self.audio.as_ref(), &mut self.audio_log, self.speed_percent);
             return;
@@ -4356,6 +4438,15 @@ impl App {
 
     /// The stylus at `pos` on a picture drawn at `at` (x, y, w, h).
     fn set_stylus_at(&mut self, pos: Option<(f64, f64)>, at: (f32, f32, f32, f32)) {
+        // A turned picture (Video > Screen rotation; not the Leapster's):
+        // the point on it unturned.
+        let (pos, at) = match pos {
+            Some(p) if self.session.is_none() => {
+                let (p, at) = Gpu::unrotate_point(p, at, self.settings.screen_rotation);
+                (Some(p), at)
+            }
+            _ => (pos, at),
+        };
         // The LeapPad Academy's touch screen: the finger in its window's pixels.
         if let Some(t) = &self.lfa {
             let (x, y, w, h) = at;
@@ -4850,6 +4941,16 @@ impl App {
         } else {
             None
         };
+        // Video > Screen rotation: the picture turned (the stylus with it,
+        // `set_stylus_at`).
+        let tv_size = match tv_size {
+            Some(size) if self.settings.screen_rotation % 4 != 0 => {
+                let (px, turned) = Gpu::rotate(&self.tv_frame, size, self.settings.screen_rotation);
+                self.tv_frame = px;
+                Some(turned)
+            }
+            other => other,
+        };
         let touch_pads = self.touch_pads();
         self.poll_debugger();
         // F3: whether the console's picture changed (the game's own frame
@@ -5039,7 +5140,7 @@ impl App {
             }
             if let Some(tw) = twist {
                 let at = screen.unwrap_or_else(|| {
-                    let size = (ribbit_twist::SCREEN_W, ribbit_twist::SCREEN_H);
+                    let size = tv_size.unwrap_or((ribbit_twist::SCREEN_W, ribbit_twist::SCREEN_H));
                     let (x, y, w, h) = Gpu::tv_rect((area.min.x, area.min.y, area.width(), area.height()), size);
                     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
                 });

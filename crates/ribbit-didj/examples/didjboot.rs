@@ -82,6 +82,8 @@ fn main() {
     let enhanced = std::env::var_os("DIDJ_ORIGINAL").is_none();
     let fixed = ribbit_didj::enhanced::apply(&mut flash, &original, enhanced);
     eprintln!("enhanced: {fixed} fixes; factory data added: {}", flash.add_factory_data());
+    // /Didj's free cluster count, as the app sets it at each power-on.
+    eprintln!("free cluster count set: {:?}", ribbit_didj::brio::set_free_count(&mut flash));
 
     let base = flash.clone();
     let mut didj = Didj::with_sdram(flash, ribbit_didj::enhanced::sdram_size(enhanced));
